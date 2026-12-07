@@ -14,6 +14,7 @@
 - List endpoints in MVP cap results at 250; cursor pagination is required before production scaling.
 - Unauthorized `401`; scope/role failure `403`; missing entity `404`; validation `422`; state conflict/duplicate/overlap `409`.
 - All write calls are authenticated. No public create endpoint is exposed in the current build.
+- The `viewer` role is read-only: any non-GET request from a viewer session is rejected with `403`.
 
 ## 2. Authentication and reference data
 
@@ -33,7 +34,7 @@
 | POST | `/users` | Create scoped user | Super Admin |
 | POST | `/users/{id}/reset-password` | Reset password, clear MFA enrollment, revoke sessions, and require re-enrollment when policy applies | Super Admin |
 | POST | `/users/{id}/deactivate` | Deactivate account and revoke sessions | Super Admin |
-| GET | `/dashboard` | Aggregated accessible KPIs | Authenticated |
+| GET | `/dashboard` | Aggregated accessible KPIs | Authenticated; group-wide counters are scoped to the caller's activities |
 
 ### Example login
 
@@ -104,7 +105,9 @@ Invalid transitions return 409. `approved`, `signed`, `active`, and `terminated`
 
 ### Payment validation
 
-If `contract_id` is supplied, the payment currency must equal the contract currency. The current MVP does not yet provide allocation across multiple installments, refunds/reversals, bank reconciliation, or FX conversion.
+If `contract_id` is supplied, the contract must belong to the selected activity and its currency must equal the payment currency. A payment may reference a third-party payer, but the payer must still be accessible in that activity. If `installment_id` is supplied it must belong to that same contract and share the currency. The current MVP does not yet provide allocation across multiple installments, refunds/reversals, bank reconciliation, or FX conversion.
+
+Currency codes are normalized to upper case; `egp` and `EGP` are stored identically. Asset-bound bookings must use the asset currency: a property reservation must match the unit currency and a car booking must match the car currency.
 
 ## 5. Real Estate
 
@@ -116,7 +119,7 @@ If `contract_id` is supplied, the payment currency must equal the contract curre
 | POST | `/real-estate/projects/{project_id}/units` | Add unit |
 | GET | `/real-estate/units` | List all visible units |
 | GET | `/real-estate/reservations` | List reservations |
-| POST | `/real-estate/reservations` | Create temporary reservation |
+| POST | `/real-estate/reservations` | Create temporary reservation (party must exist and be accessible; currency must match the unit) |
 | POST | `/real-estate/reservations/{id}/cancel` | Cancel active reservation |
 
 A reservation body includes `unit_id`, `party_id`, `start_at`, `expires_at`, `deposit_amount`, `currency`. An overlapping pending/confirmed reservation or a sold/blocked unit returns 409.

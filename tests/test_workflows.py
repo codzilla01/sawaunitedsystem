@@ -111,7 +111,6 @@ def test_contract_lifecycle_and_payment_currency(auth, party):
 
 
 def test_unit_access_is_enforced_for_non_admin(client):
-    from app.database import Base
     from app.main import app
     # An authenticated sales user without unit assignments must not read restricted module data.
     from app.database import get_db
