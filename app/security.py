@@ -70,6 +70,9 @@ def get_current_user(request: Request, db: Session = Depends(get_db)) -> User:
         raise HTTPException(status_code=403, detail="يلزم إكمال التحقق بالمصادقة الثنائية")
     if is_mfa_required(user.role) and not user.mfa_enabled and not is_mfa_route:
         raise HTTPException(status_code=403, detail="يلزم إعداد المصادقة الثنائية قبل استخدام النظام")
+    if user.role == "viewer" and not is_mfa_route and request.method not in {"GET", "HEAD", "OPTIONS"}:
+        # The viewer role is read-only; the UI and API must agree on that.
+        raise HTTPException(status_code=403, detail="حساب العرض للقراءة فقط")
     return user
 
 def set_session_cookie(response, token: str):

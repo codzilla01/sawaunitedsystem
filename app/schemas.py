@@ -1,6 +1,20 @@
 from datetime import date, datetime
 from decimal import Decimal
-from pydantic import BaseModel, Field, ConfigDict
+from typing import Annotated
+
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
+
+
+def _normalize_currency(value: str) -> str:
+    code = value.strip().upper()
+    if len(code) != 3 or not code.isalpha():
+        raise ValueError("currency must be a three-letter ISO 4217 code")
+    return code
+
+
+# Money is always stored with an upper-case ISO currency code so comparisons between
+# contracts, installments and payments cannot diverge because of letter case.
+CurrencyCode = Annotated[str, AfterValidator(_normalize_currency)]
 
 class ORMModel(BaseModel):
     model_config = ConfigDict(from_attributes=True)
@@ -41,7 +55,7 @@ class OpportunityIn(BaseModel):
     lead_id: str | None = None
     title: str
     expected_value: Decimal | None = None
-    currency: str = "EGP"
+    currency: CurrencyCode = "EGP"
     probability: int = Field(default=20, ge=0, le=100)
     notes: str | None = None
 
@@ -53,7 +67,7 @@ class ContractIn(BaseModel):
     party_id: str
     opportunity_id: str | None = None
     contract_type: str
-    currency: str
+    currency: CurrencyCode
     total_value: Decimal = Field(ge=0)
     start_date: date | None = None
     end_date: date | None = None
@@ -67,7 +81,7 @@ class PaymentIn(BaseModel):
     business_unit_code: str
     country_code: str
     amount: Decimal = Field(gt=0)
-    currency: str
+    currency: CurrencyCode
     method: str = "bank_transfer"
     reference: str | None = None
     notes: str | None = None
@@ -86,7 +100,7 @@ class PropertyUnitIn(BaseModel):
     area_sqm: Decimal | None = None
     bedrooms: int | None = None
     price: Decimal = Field(gt=0)
-    currency: str
+    currency: CurrencyCode
 
 class PropertyReservationIn(BaseModel):
     unit_id: str
@@ -94,7 +108,7 @@ class PropertyReservationIn(BaseModel):
     start_at: datetime
     expires_at: datetime
     deposit_amount: Decimal = Field(default=Decimal("0"), ge=0)
-    currency: str
+    currency: CurrencyCode
 
 class FoodProductIn(BaseModel):
     sku: str
@@ -105,7 +119,7 @@ class FoodProductIn(BaseModel):
     reorder_level: Decimal = Field(default=Decimal("0"), ge=0)
     cost_price: Decimal | None = None
     sale_price: Decimal | None = None
-    currency: str = "EGP"
+    currency: CurrencyCode = "EGP"
 
 class FoodLineIn(BaseModel):
     product_id: str
@@ -117,7 +131,7 @@ class FoodOrderIn(BaseModel):
     customer_party_id: str
     supplier_party_id: str | None = None
     country_code: str
-    currency: str
+    currency: CurrencyCode
     commission_rate: Decimal = Field(default=Decimal("0"), ge=0, le=100)
     lines: list[FoodLineIn] = Field(min_length=1)
 
@@ -130,7 +144,7 @@ class CarIn(BaseModel):
     country_code: str
     city: str
     daily_rate: Decimal = Field(gt=0)
-    currency: str
+    currency: CurrencyCode
     odometer_km: int = Field(default=0, ge=0)
 
 class CarBookingIn(BaseModel):
@@ -138,7 +152,7 @@ class CarBookingIn(BaseModel):
     party_id: str
     start_at: datetime
     end_at: datetime
-    currency: str
+    currency: CurrencyCode
     total_amount: Decimal = Field(gt=0)
     deposit_amount: Decimal = Field(default=Decimal("0"), ge=0)
 
@@ -169,7 +183,7 @@ class CountryIn(BaseModel):
     code: str = Field(min_length=2, max_length=2)
     name_ar: str
     name_en: str
-    default_currency: str = Field(min_length=3, max_length=3)
+    default_currency: CurrencyCode = Field(min_length=3, max_length=3)
     timezone: str = "UTC"
 
 class BusinessUnitIn(BaseModel):

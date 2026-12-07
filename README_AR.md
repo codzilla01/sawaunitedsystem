@@ -31,7 +31,7 @@ Copy-Item .env.example .env
 python -c "import secrets; print(secrets.token_urlsafe(48))"
 ```
 
-ضع قيمة سرية قوية في `SECRET_KEY` داخل `.env`، وغيّر `BOOTSTRAP_ADMIN_PASSWORD` إلى كلمة مرور فريدة لا تقل عن 12 حرفًا. ثم:
+ضع قيمة سرية قوية في `SECRET_KEY` داخل `.env`، وغيّر `BOOTSTRAP_ADMIN_PASSWORD` إلى كلمة مرور فريدة لا تقل عن 16 حرفًا. ثم:
 
 ```powershell
 uvicorn app.main:app --reload
@@ -70,6 +70,17 @@ cp .env.example .env
 # عدّل SECRET_KEY وكلمة مرور المدير وقيم قاعدة البيانات قبل التشغيل
 docker compose up --build
 ```
+
+### أول تشغيل إنتاجي (Docker)
+
+في `compose.production.yml` لا ينشئ التطبيق المدير تلقائيًا عند بدء التشغيل (فشل مغلق ومقصود).
+بعد أن يصبح المكدس سليمًا، أنشئ البيانات المرجعية والمدير مرة واحدة من داخل الحاوية:
+
+```bash
+docker compose -f compose.production.yml exec app python -m scripts.initialize_production
+```
+
+يقرأ الأمر `BOOTSTRAP_ADMIN_EMAIL` و`BOOTSTRAP_ADMIN_PASSWORD` (16 حرفًا على الأقل)، وهو آمن للتكرار لنفس البريد.
 
 ## التوثيق الفني
 
@@ -118,6 +129,8 @@ docker compose up --build
 ## أدوار النظام
 
 `super_admin`, `group_manager`, `business_manager`, `sales`, `contract_manager`, `accountant`, `operations`, `viewer`.
+
+دور `viewer` للقراءة فقط: كل طلبات الكتابة (POST) تُرفض له بـ403 على مستوى API وليس الواجهة فقط.
 
 الحسابات غير العليا يجب إسنادها إلى نشاط واحد على الأقل. سجلات الأطراف للأدوار المقيدة لا تظهر إلا إذا رُبطت بالنشاط المصرح للمستخدم.
 

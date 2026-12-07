@@ -1,16 +1,16 @@
 from __future__ import annotations
-import os, json, hashlib, shutil
+import os, json, hashlib
 from contextlib import asynccontextmanager
 from pathlib import Path
-from datetime import datetime, date, timezone
+from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from uuid import uuid4
-from fastapi import FastAPI, Depends, HTTPException, Request, Response, status
-from fastapi.responses import HTMLResponse, FileResponse
+from fastapi import FastAPI, Depends, HTTPException, Request, Response
+from fastapi.responses import HTMLResponse
 from fastapi import UploadFile, File, Form
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.orm import Session
-from sqlalchemy import or_, and_, func, inspect, text
+from sqlalchemy import or_, func, inspect, text
 from sqlalchemy.exc import IntegrityError
 from .database import Base, engine, get_db, SessionLocal
 from . import models as m
@@ -150,7 +150,23 @@ def unit_by_code(db: Session, code: str) -> m.BusinessUnit:
         raise HTTPException(422, f"نشاط غير معروف: {code}")
     return unit
 
-def ensure_unit_access(user: m.User, unit: m.BusinessUnit):
+def ensure_country(db: Session, code: str | None):
+    """Reject unknown country codes explicitly instead of surfacing a raw FK error."""
+    if not code or not db.get(m.Country, code):
+        raise HTTPException(422, f"رمز الدولة غير معروف: {code}")
+
+def get_party_or_404(db: Session, party_id: str | None) -> m.Party | None:
+    """Resolve an optional party id so missing references return 404, not a FK conflict."""
+    if not party_id:
+        return None
+    party = db.get(m.Party, party_id)
+    if not party:
+        raise HTTPException(404, "ملف الطرف غير موجود")
+    return party
+
+def ensure_unit_access(user: m.User, unit: m.BusinessUnit | None):
+    if unit is None:
+        raise HTTPException(404, "النشاط غير موجود")
     if user.role in {"super_admin", "group_manager"}:
         return
     allowed = {x.business_unit_id for x in user.units}
@@ -326,7 +342,7 @@ def create_user(payload: UserIn, db: Session = Depends(get_db), user: m.User = D
         raise HTTPException(422, "يجب تخصيص نشاط واحد على الأقل لهذا المستخدم")
     row = m.User(email=email, full_name=payload.full_name, password_hash=hash_password(payload.password), role=payload.role)
     db.add(row); db.flush()
-    for code in payload.business_unit_codes:
+    for code in dict.fromkeys(payload.business_unit_codes):
         unit = unit_by_code(db, code)
         db.add(m.UserBusinessUnit(user_id=row.id, business_unit_id=unit.id))
     audit(db, user, "create", "user", row.id, {"email": row.email, "role": row.role})
@@ -365,10 +381,13 @@ def deactivate_user(user_id: str, db: Session = Depends(get_db), user: m.User = 
 
 @app.get("/api/v1/dashboard")
 def dashboard(db: Session = Depends(get_db), user: m.User = Depends(get_current_user)):
+    privileged = user.role in {"super_admin", "group_manager"}
+    allowed_ids = [x.business_unit_id for x in user.units]
     units = db.query(m.BusinessUnit).filter(m.BusinessUnit.active.is_(True)).all()
-    if user.role not in {"super_admin", "group_manager"}:
-        allowed_ids = {x.business_unit_id for x in user.units}
-        units = [u for u in units if u.id in allowed_ids]
+    if not privileged:
+        allowed = set(allowed_ids)
+        units = [u for u in units if u.id in allowed]
+    accessible_codes = {u.code for u in units}
     result = []
     for unit in units:
         leads = db.query(m.Lead).filter(m.Lead.business_unit_id == unit.id).count()
@@ -378,11 +397,28 @@ def dashboard(db: Session = Depends(get_db), user: m.User = Depends(get_current_
                                                          m.Contract.status.in_(["draft", "review", "approved", "sent"])).count()
         result.append({"code": unit.code, "name_ar": unit.name_ar, "leads": leads,
                        "opportunities": opps, "contracts": contracts, "pending_contracts": pending_contracts})
+    # Group-wide KPIs are only exposed to unrestricted roles; scoped users see their own units.
+    if privileged:
+        parties = db.query(m.Party).count()
+        active_cars = db.query(m.Car).filter(m.Car.status == "available").count()
+        food_products = db.query(m.FoodProduct).filter(m.FoodProduct.active.is_(True)).count()
+        open_tasks = db.query(m.Task).filter(m.Task.status == "open").count()
+    else:
+        parties = (db.query(m.Party).join(m.PartyBusinessUnit)
+                   .filter(m.PartyBusinessUnit.business_unit_id.in_(allowed_ids),
+                           m.Party.active.is_(True))
+                   .distinct().count())
+        active_cars = (db.query(m.Car).filter(m.Car.status == "available").count()
+                       if "MASHARY_CARS" in accessible_codes else 0)
+        food_products = (db.query(m.FoodProduct).filter(m.FoodProduct.active.is_(True)).count()
+                         if "SAWA_FOOD" in accessible_codes else 0)
+        open_tasks = db.query(m.Task).filter(m.Task.status == "open",
+                                             m.Task.business_unit_id.in_(allowed_ids)).count()
     return {"business_units": result,
-            "parties": db.query(m.Party).count(),
-            "active_cars": db.query(m.Car).filter(m.Car.status == "available").count(),
-            "food_products": db.query(m.FoodProduct).filter(m.FoodProduct.active.is_(True)).count(),
-            "open_tasks": db.query(m.Task).filter(m.Task.status == "open").count()}
+            "parties": parties,
+            "active_cars": active_cars,
+            "food_products": food_products,
+            "open_tasks": open_tasks}
 
 # CRM
 @app.get("/api/v1/parties")
@@ -398,12 +434,14 @@ def list_parties(q: str | None = None, db: Session = Depends(get_db), user: m.Us
 
 @app.post("/api/v1/parties", status_code=201)
 def create_party(payload: PartyIn, request: Request, db: Session = Depends(get_db), user: m.User = Depends(get_current_user)):
+    if payload.country_code:
+        ensure_country(db, payload.country_code)
     data = payload.model_dump(exclude={"business_unit_codes"})
     party = m.Party(**data)
     db.add(party); db.flush()
     if user.role not in {"super_admin", "group_manager"} and not payload.business_unit_codes:
         db.rollback(); raise HTTPException(422, "يجب ربط العميل بنشاط واحد على الأقل")
-    for code in payload.business_unit_codes:
+    for code in dict.fromkeys(payload.business_unit_codes):
         business_unit = unit_by_code(db, code); ensure_unit_access(user, business_unit)
         db.add(m.PartyBusinessUnit(party_id=party.id, business_unit_id=business_unit.id))
     audit(db, user, "create", "party", party.id, {"display_name": party.display_name}, request.client.host if request.client else None)
@@ -422,6 +460,8 @@ def list_leads(business_unit_code: str | None = None, db: Session = Depends(get_
 @app.post("/api/v1/leads", status_code=201)
 def create_lead(payload: LeadIn, request: Request, db: Session = Depends(get_db), user: m.User = Depends(get_current_user)):
     unit = unit_by_code(db, payload.business_unit_code); ensure_unit_access(user, unit)
+    ensure_country(db, payload.country_code)
+    get_party_or_404(db, payload.party_id)
     ensure_party_access(db, user, payload.party_id, unit)
     row = m.Lead(party_id=payload.party_id, business_unit_id=unit.id, country_code=payload.country_code,
                  source=payload.source, subject=payload.subject, assigned_to=payload.assigned_to, notes=payload.notes)
@@ -440,8 +480,15 @@ def list_opportunities(business_unit_code: str | None = None, db: Session = Depe
 @app.post("/api/v1/opportunities", status_code=201)
 def create_opportunity(payload: OpportunityIn, request: Request, db: Session = Depends(get_db), user: m.User = Depends(get_current_user)):
     unit = unit_by_code(db, payload.business_unit_code); ensure_unit_access(user, unit)
-    if not db.get(m.Party, payload.party_id): raise HTTPException(404, "العميل غير موجود")
+    ensure_country(db, payload.country_code)
+    get_party_or_404(db, payload.party_id)
     ensure_party_access(db, user, payload.party_id, unit)
+    if payload.lead_id:
+        lead = db.get(m.Lead, payload.lead_id)
+        if not lead:
+            raise HTTPException(404, "العميل المحتمل المرتبط غير موجود")
+        if lead.business_unit_id != unit.id or (lead.party_id and lead.party_id != payload.party_id):
+            raise HTTPException(422, "العميل المحتمل لا ينتمي إلى نفس النشاط والطرف")
     data = payload.model_dump(exclude={"business_unit_code"})
     row = m.Opportunity(**data, business_unit_id=unit.id, owner_id=user.id)
     db.add(row); db.flush(); audit(db, user, "create", "opportunity", row.id)
@@ -464,8 +511,15 @@ def list_contracts(business_unit_code: str | None = None, db: Session = Depends(
 @app.post("/api/v1/contracts", status_code=201)
 def create_contract(payload: ContractIn, request: Request, db: Session = Depends(get_db), user: m.User = Depends(get_current_user)):
     unit = unit_by_code(db, payload.business_unit_code); ensure_unit_access(user, unit)
-    if not db.get(m.Party, payload.party_id): raise HTTPException(404, "الطرف المتعاقد غير موجود")
+    ensure_country(db, payload.country_code)
+    get_party_or_404(db, payload.party_id)
     ensure_party_access(db, user, payload.party_id, unit)
+    if payload.opportunity_id:
+        opportunity = db.get(m.Opportunity, payload.opportunity_id)
+        if not opportunity:
+            raise HTTPException(404, "الفرصة المرتبطة غير موجودة")
+        if opportunity.business_unit_id != unit.id or opportunity.party_id != payload.party_id:
+            raise HTTPException(422, "الفرصة لا تنتمي إلى نفس النشاط والطرف")
     if payload.end_date and payload.start_date and payload.end_date < payload.start_date: raise HTTPException(422, "تاريخ نهاية العقد يسبق تاريخ بدايته")
     data = payload.model_dump(exclude={"business_unit_code"})
     row = m.Contract(**data, business_unit_id=unit.id, created_by=user.id)
@@ -494,13 +548,23 @@ def transition_contract(contract_id: str, new_status: str, request: Request, db:
 def create_payment(payload: PaymentIn, request: Request, db: Session = Depends(get_db), user: m.User = Depends(get_current_user)):
     require_any_role(user, {"super_admin", "group_manager", "business_manager", "accountant"})
     unit = unit_by_code(db, payload.business_unit_code); ensure_unit_access(user, unit)
+    ensure_country(db, payload.country_code)
     if payload.direction not in {"receipt", "payment"}: raise HTTPException(422, "اتجاه الحركة غير صحيح")
-    if not db.get(m.Party, payload.party_id): raise HTTPException(404, "الطرف غير موجود")
+    get_party_or_404(db, payload.party_id)
     ensure_party_access(db, user, payload.party_id, unit)
     if payload.contract_id:
         contract = db.get(m.Contract, payload.contract_id)
         if not contract: raise HTTPException(404, "العقد غير موجود")
+        if contract.business_unit_id != unit.id:
+            raise HTTPException(422, "العقد لا ينتمي إلى النشاط المحدد للحركة المالية")
         if contract.currency != payload.currency: raise HTTPException(422, "عملة الحركة يجب أن تطابق عملة العقد")
+    if payload.installment_id:
+        installment = db.get(m.Installment, payload.installment_id)
+        if not installment: raise HTTPException(404, "القسط غير موجود")
+        if not payload.contract_id or installment.contract_id != payload.contract_id:
+            raise HTTPException(422, "القسط لا ينتمي إلى العقد المحدد")
+        if installment.currency != payload.currency:
+            raise HTTPException(422, "عملة الحركة يجب أن تطابق عملة القسط")
     row = m.Payment(**payload.model_dump(exclude={"business_unit_code"}), business_unit_id=unit.id)
     db.add(row); db.flush(); audit(db, user, "create", "payment", row.id, {"amount": str(row.amount), "currency": row.currency})
     db.commit(); db.refresh(row); return row
@@ -523,6 +587,8 @@ def list_projects(db: Session = Depends(get_db), user: m.User = Depends(get_curr
 @app.post("/api/v1/real-estate/projects", status_code=201)
 def create_project(payload: ProjectIn, request: Request, db: Session = Depends(get_db), user: m.User = Depends(get_current_user)):
     ensure_unit_access(user, unit_by_code(db, "REAL_ESTATE"))
+    ensure_country(db, payload.country_code)
+    get_party_or_404(db, payload.developer_party_id)
     row = m.RealEstateProject(**payload.model_dump()); db.add(row); db.flush()
     audit(db, user, "create", "real_estate_project", row.id)
     db.commit(); db.refresh(row); return row
@@ -554,9 +620,13 @@ def list_property_reservations(db: Session = Depends(get_db), user: m.User = Dep
 
 @app.post("/api/v1/real-estate/reservations", status_code=201)
 def create_property_reservation(payload: PropertyReservationIn, request: Request, db: Session = Depends(get_db), user: m.User = Depends(get_current_user)):
-    ensure_unit_access(user, unit_by_code(db, "REAL_ESTATE"))
+    real_estate = unit_by_code(db, "REAL_ESTATE"); ensure_unit_access(user, real_estate)
+    get_party_or_404(db, payload.party_id)
+    ensure_party_access(db, user, payload.party_id, real_estate)
     unit = db.query(m.PropertyUnit).filter(m.PropertyUnit.id == payload.unit_id).with_for_update().first()
     if not unit: raise HTTPException(404, "الوحدة غير موجودة")
+    if unit.currency != payload.currency:
+        raise HTTPException(422, "عملة الحجز يجب أن تطابق عملة الوحدة")
     start, end = norm_dt(payload.start_at), norm_dt(payload.expires_at)
     if end <= start: raise HTTPException(422, "انتهاء الحجز يجب أن يكون بعد بدايته")
     now = datetime.now(timezone.utc)
@@ -579,11 +649,12 @@ def cancel_property_reservation(reservation_id: str, db: Session = Depends(get_d
     if not row: raise HTTPException(404, "الحجز غير موجود")
     if row.status not in {"pending", "confirmed"}: raise HTTPException(409, "لا يمكن إلغاء هذا الحجز")
     row.status = "cancelled"
+    audit(db, user, "cancel", "property_reservation", row.id)
     unit = db.get(m.PropertyUnit, row.unit_id)
     other = db.query(m.PropertyReservation).filter(m.PropertyReservation.unit_id == row.unit_id,
         m.PropertyReservation.id != row.id, m.PropertyReservation.status.in_(["pending", "confirmed"]),
         m.PropertyReservation.expires_at > datetime.now(timezone.utc)).first()
-    if not other and unit.status == "reserved": unit.status = "available"
+    if not other and unit and unit.status == "reserved": unit.status = "available"
     db.commit(); db.refresh(row); return row
 
 # Sawa Food
@@ -607,9 +678,25 @@ def create_food_order(payload: FoodOrderIn, db: Session = Depends(get_db), user:
     if payload.business_model == "brokerage" and not payload.supplier_party_id:
         raise HTTPException(422, "يجب تحديد المورد في صفقة الوساطة")
     food_unit = unit_by_code(db, "SAWA_FOOD")
+    ensure_country(db, payload.country_code)
+    get_party_or_404(db, payload.customer_party_id)
+    get_party_or_404(db, payload.supplier_party_id)
     ensure_party_access(db, user, payload.customer_party_id, food_unit)
     ensure_party_access(db, user, payload.supplier_party_id, food_unit)
+    product_ids = [line.product_id for line in payload.lines]
+    if len(set(product_ids)) != len(product_ids):
+        # One stock row cannot be decremented by duplicate lines without risking a negative balance.
+        raise HTTPException(422, "لا يمكن تكرار الصنف نفسه في الطلب؛ اجمع الكميات في سطر واحد")
+    for product_id in product_ids:
+        product = db.get(m.FoodProduct, product_id)
+        if not product:
+            raise HTTPException(404, f"الصنف غير موجود: {product_id}")
+        if not product.active:
+            raise HTTPException(409, f"الصنف غير نشط: {product.name}")
+        if product.currency != payload.currency:
+            raise HTTPException(422, "عملة الصنف لا تطابق عملة الطلب")
     total = sum((x.quantity * x.unit_price for x in payload.lines), Decimal("0"))
+    total = total.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     commission = (total * payload.commission_rate / Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     order = m.FoodOrder(order_no=new_number("SF"), business_model=payload.business_model,
         customer_party_id=payload.customer_party_id, supplier_party_id=payload.supplier_party_id,
@@ -617,10 +704,8 @@ def create_food_order(payload: FoodOrderIn, db: Session = Depends(get_db), user:
         commission_rate=payload.commission_rate, commission_amount=commission, status="draft")
     db.add(order); db.flush()
     for line in payload.lines:
-        product = db.get(m.FoodProduct, line.product_id)
-        if not product: db.rollback(); raise HTTPException(404, f"الصنف غير موجود: {line.product_id}")
-        if product.currency != payload.currency: db.rollback(); raise HTTPException(422, "عملة الصنف لا تطابق عملة الطلب")
         db.add(m.FoodOrderLine(order_id=order.id, product_id=line.product_id, quantity=line.quantity, unit_price=line.unit_price))
+    audit(db, user, "create", "food_order", order.id, {"business_model": order.business_model, "goods_total": str(order.goods_total)})
     db.commit(); db.refresh(order); return order
 
 @app.get("/api/v1/food/orders")
@@ -643,16 +728,20 @@ def fulfill_food_order(order_id: str, db: Session = Depends(get_db), user: m.Use
         products = db.query(m.FoodProduct).filter(m.FoodProduct.id.in_(product_ids)) \
             .order_by(m.FoodProduct.id).with_for_update().all()
         products_by_id = {product.id: product for product in products}
+        # Aggregate across lines so legacy orders with repeated products cannot oversell stock.
+        required = {}
         for line in lines:
-            product = products_by_id.get(line.product_id)
+            required[line.product_id] = required.get(line.product_id, Decimal("0")) + line.quantity
+        for product_id, quantity in required.items():
+            product = products_by_id.get(product_id)
             if not product:
                 raise HTTPException(409, "تعذر العثور على صنف في الطلب")
-            if product.stock_quantity < line.quantity:
+            if product.stock_quantity < quantity:
                 raise HTTPException(409, f"المخزون غير كافٍ للصنف {product.name}")
-        for line in lines:
-            product = products_by_id[line.product_id]
-            product.stock_quantity -= line.quantity
-            db.add(m.StockMovement(product_id=product.id, order_id=order.id, movement_type="out", quantity=line.quantity))
+        for product_id, quantity in required.items():
+            product = products_by_id[product_id]
+            product.stock_quantity -= quantity
+            db.add(m.StockMovement(product_id=product.id, order_id=order.id, movement_type="out", quantity=quantity))
     order.status = "fulfilled"; audit(db, user, "fulfill", "food_order", order.id, {"business_model": order.business_model})
     db.commit(); db.refresh(order); return order
 
@@ -665,6 +754,7 @@ def list_cars(db: Session = Depends(get_db), user: m.User = Depends(get_current_
 @app.post("/api/v1/cars", status_code=201)
 def create_car(payload: CarIn, db: Session = Depends(get_db), user: m.User = Depends(get_current_user)):
     ensure_unit_access(user, unit_by_code(db, "MASHARY_CARS"))
+    ensure_country(db, payload.country_code)
     row = m.Car(**payload.model_dump()); db.add(row)
     try: db.commit(); db.refresh(row)
     except IntegrityError: db.rollback(); raise HTTPException(409, "رقم تسجيل السيارة مستخدم بالفعل")
@@ -674,20 +764,29 @@ def create_car(payload: CarIn, db: Session = Depends(get_db), user: m.User = Dep
 def create_maintenance(payload: MaintenanceIn, db: Session = Depends(get_db), user: m.User = Depends(get_current_user)):
     require_any_role(user, {"super_admin", "group_manager", "business_manager", "operations"})
     ensure_unit_access(user, unit_by_code(db, "MASHARY_CARS"))
-    car = db.get(m.Car, payload.car_id)
+    # Lock the car row so a maintenance block cannot race a concurrent booking check.
+    car = db.query(m.Car).filter(m.Car.id == payload.car_id).with_for_update().first()
     if not car: raise HTTPException(404, "السيارة غير موجودة")
     start, end = norm_dt(payload.start_at), norm_dt(payload.end_at)
     if end <= start: raise HTTPException(422, "تاريخ نهاية الصيانة يجب أن يكون بعد بدايتها")
+    conflict = db.query(m.CarBooking).filter(m.CarBooking.car_id == car.id,
+        m.CarBooking.status.in_(["pending", "confirmed", "active"]),
+        m.CarBooking.start_at < end, m.CarBooking.end_at > start).first()
+    if conflict: raise HTTPException(409, "توجد حجوزات متعارضة مع فترة الصيانة المطلوبة")
     row = m.CarMaintenanceBlock(car_id=car.id, start_at=start, end_at=end, reason=payload.reason)
-    db.add(row); db.commit(); db.refresh(row); return row
+    db.add(row); db.flush(); audit(db, user, "create", "car_maintenance", row.id, {"car_id": car.id})
+    db.commit(); db.refresh(row); return row
 
 @app.post("/api/v1/cars/bookings", status_code=201)
 def create_car_booking(payload: CarBookingIn, db: Session = Depends(get_db), user: m.User = Depends(get_current_user)):
     ensure_unit_access(user, unit_by_code(db, "MASHARY_CARS"))
     car = db.query(m.Car).filter(m.Car.id == payload.car_id).with_for_update().first()
     if not car: raise HTTPException(404, "السيارة غير موجودة")
+    get_party_or_404(db, payload.party_id)
     ensure_party_access(db, user, payload.party_id, unit_by_code(db, "MASHARY_CARS"))
     if car.status in {"inactive", "sold", "blocked"}: raise HTTPException(409, "السيارة غير متاحة للتأجير")
+    if car.currency != payload.currency:
+        raise HTTPException(422, "عملة الحجز يجب أن تطابق عملة السيارة")
     start, end = norm_dt(payload.start_at), norm_dt(payload.end_at)
     if end <= start: raise HTTPException(422, "وقت الإرجاع يجب أن يكون بعد وقت الاستلام")
     conflict = db.query(m.CarBooking).filter(m.CarBooking.car_id == car.id,
@@ -700,16 +799,26 @@ def create_car_booking(payload: CarBookingIn, db: Session = Depends(get_db), use
     row = m.CarBooking(booking_no=new_number("MC"), car_id=car.id, party_id=payload.party_id,
         start_at=start, end_at=end, currency=payload.currency, total_amount=payload.total_amount,
         deposit_amount=payload.deposit_amount, status="pending")
-    db.add(row); db.commit(); db.refresh(row); return row
+    db.add(row); db.flush(); audit(db, user, "create", "car_booking", row.id, {"car_id": car.id})
+    db.commit(); db.refresh(row); return row
 
 @app.post("/api/v1/cars/bookings/{booking_id}/confirm")
 def confirm_car_booking(booking_id: str, db: Session = Depends(get_db), user: m.User = Depends(get_current_user)):
     require_any_role(user, {"super_admin", "group_manager", "business_manager", "operations"})
     ensure_unit_access(user, unit_by_code(db, "MASHARY_CARS"))
-    row = db.get(m.CarBooking, booking_id)
+    row = db.query(m.CarBooking).filter(m.CarBooking.id == booking_id).with_for_update().first()
     if not row: raise HTTPException(404, "الحجز غير موجود")
     if row.status != "pending": raise HTTPException(409, "الحجز ليس في حالة انتظار")
-    row.status = "confirmed"; db.commit(); db.refresh(row); return row
+    # Availability can change while a booking waits; re-check before confirming.
+    conflict = db.query(m.CarBooking).filter(m.CarBooking.car_id == row.car_id,
+        m.CarBooking.id != row.id, m.CarBooking.status.in_(["pending", "confirmed", "active"]),
+        m.CarBooking.start_at < row.end_at, m.CarBooking.end_at > row.start_at).first()
+    maintenance = db.query(m.CarMaintenanceBlock).filter(m.CarMaintenanceBlock.car_id == row.car_id,
+        m.CarMaintenanceBlock.status == "scheduled", m.CarMaintenanceBlock.start_at < row.end_at,
+        m.CarMaintenanceBlock.end_at > row.start_at).first()
+    if conflict or maintenance: raise HTTPException(409, "لا يمكن تأكيد الحجز: السيارة غير متاحة خلال الفترة")
+    row.status = "confirmed"; audit(db, user, "confirm", "car_booking", row.id)
+    db.commit(); db.refresh(row); return row
 
 @app.get("/api/v1/cars/bookings")
 def list_car_bookings(db: Session = Depends(get_db), user: m.User = Depends(get_current_user)):
@@ -804,7 +913,10 @@ def download_document(document_id: str, db: Session = Depends(get_db), user: m.U
     if not row.business_unit_id and user.role not in {"super_admin", "group_manager"}:
         raise HTTPException(403, "مستند مقيد للإدارة")
     if row.business_unit_id:
-        ensure_unit_access(user, db.get(m.BusinessUnit, row.business_unit_id))
+        unit = db.get(m.BusinessUnit, row.business_unit_id)
+        if not unit:
+            raise HTTPException(404, "النشاط المرتبط بالمستند غير موجود")
+        ensure_unit_access(user, unit)
     from urllib.parse import quote
     return Response(load_document(row.storage_key), media_type="application/octet-stream",
                     headers={"Content-Disposition": "attachment; filename*=UTF-8''" + quote(row.original_filename, safe=""),
@@ -828,7 +940,8 @@ def create_task(payload: TaskIn, db: Session = Depends(get_db), user: m.User = D
 @app.get("/api/v1/audit-logs")
 def list_audit_logs(limit: int = 100, db: Session = Depends(get_db), user: m.User = Depends(get_current_user)):
     require_any_role(user, {"super_admin", "group_manager"})
-    return db.query(m.AuditLog).order_by(m.AuditLog.created_at.desc()).limit(min(limit, 500)).all()
+    limit = max(1, min(limit, 500))
+    return db.query(m.AuditLog).order_by(m.AuditLog.created_at.desc()).limit(limit).all()
 
 @app.exception_handler(IntegrityError)
 async def integrity_handler(request: Request, exc: IntegrityError):
